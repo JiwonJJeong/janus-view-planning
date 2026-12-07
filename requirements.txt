@@ -1,0 +1,4 @@
+numpy>=1.26
+torch>=2.1        # CPU build is enough for the surrogate
+matplotlib>=3.8
+pillow>=10.0

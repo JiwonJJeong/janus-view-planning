@@ -1,0 +1,21 @@
+# LaTeX build files
+*.aux
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+
+# Cluster logs and per-task outputs (merged into results/<batch>.jsonl)
+logs/
+results/*/task_*.json
+
+# Download and render caches (rebuilt by code/assets.py)
+data/bunny_dl/
+data/*_views.npz
