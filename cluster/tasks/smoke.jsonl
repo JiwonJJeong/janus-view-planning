@@ -1,0 +1,2 @@
+[{"asset": "bunny", "schedule": "linear", "kappa": 3.0, "gamma": 0.2, "rho": 0.8, "janus_paint": true, "janus_w": -2.0}, "tjanus", {"beta": 0.0, "info": "dir", "risk_model": "render", "n_gauss": 3000, "gs_kw": {"init": "ball"}, "anneal": [0.3, 1000]}, 0, 200]
+[{"asset": "bunny", "schedule": "linear", "kappa": 3.0, "gamma": 0.2, "rho": 0.8, "janus_paint": true, "janus_w": -2.0}, "random", {"n_gauss": 3000, "gs_kw": {"init": "ball"}, "anneal": [0.3, 1000]}, 0, 200]
