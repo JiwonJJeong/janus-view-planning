@@ -1,0 +1,973 @@
+% Information-driven view selection against the Janus effect.
+% Build:  latexmk -pdf report.tex      (or: pdflatex report.tex, twice)
+% Tables, result figures and every quoted number come from
+% code/analyze_final.py (results/*.tex, figs/*.pdf).
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{newtxtext,newtxmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{float}
+\usepackage{setspace}
+\usepackage{xcolor}
+\usepackage[font=small,labelfont=bf,labelsep=period]{caption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{microtype}
+\usepackage[htt]{hyphenat}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\scriptsize, breaklines=true, columns=fullflexible, frame=single, showstringspaces=false, literate={°}{{$^\circ$}}1 {−}{{-}}1 {≤}{{$\leq$}}1 {≥}{{$\geq$}}1 {×}{{$\times$}}1}
+
+\onehalfspacing
+\graphicspath{{figs/}}
+\newcommand{\PJ}{P_{\mathrm{J}}}
+\newcommand{\EER}{\mathrm{EER}}
+\input{results/final_numbers.tex}
+
+\title{\bfseries Information-Driven View Selection against the Janus
+       Effect in DreamGaussian}
+\author{Jiwon Jeong\\\small Cornell University\\\small\texttt{jj835@cornell.edu}}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-2em}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{teaser}
+  \caption{The rabbit under a teacher that can hallucinate a mirrored
+  second front ($w_{\mathrm J} = -11$). With random cameras (vanilla, the
+  run with the lowest view PSNR) the asset collapses into a shape that
+  shows the front from every side. The best run of the anchored planner
+  recovers the rabbit, with a single face and the white tail at the back.}
+  \label{fig:teaser}
+\end{figure}
+
+% ===========================================================================
+\begin{abstract}
+\noindent Text-to-3D methods such as DreamGaussian train a 3D Gaussian
+Splatting asset by rendering it from random cameras and asking a frozen 2D
+diffusion model how each render should change. Because such models favour
+the front of an object, back views are often read as fronts and the asset
+grows a second face, the Janus effect. We treat the camera as a sensing
+robot that chooses its next view. Each diffusion call is modelled as a
+probabilistic measurement that is correct with Gaussian noise set by the
+diffusion noise level, or, with a misread probability $\PJ$, a reading of
+the wrong view. A $3\times3$ information filter per Gaussian tracks what the
+asset already knows, a logistic filter anchored on that knowledge tracks
+$\PJ$, and the camera is drawn in proportion to the expected information
+of a correct reading. We test the planner on a CPU surrogate with a
+closed-form, front-biased teacher and three objects. The risk filter
+tracks the teacher's hidden misreads closely (correlation
+\HeadAnchorRpred{} on the head). On a rabbit whose teacher can hallucinate
+a mirrored second front, random cameras mostly collapse into a shape that
+shows the front from every side and succeed in only \RabbitVanillaSucc{}
+runs, while the planner forms the rabbit correctly in \RabbitAnchorSucc{}
+($p = \RabbitAnchorPs$). On a dragon it is no better than random cameras
+(\DragonAnchorSucc{} against \DragonVanillaSucc), and on a textured head it
+matches them (\HeadAnchorSucc), because its
+anchor measures geometry while the head's Janus error lies in colour.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+
+\paragraph{Score distillation.}
+DreamFusion~\cite{dreamfusion} builds a 3D asset $\theta$ from a text prompt
+$y$ without 3D training data. Each iteration it renders the asset from a
+random camera $c$, $x = A(c)\theta$, draws a noise level
+$t \sim \mathcal{U}(0.02, 0.98)$, noises the render to
+$z_t = \alpha_t x + \sigma_t\epsilon$, and asks a frozen text-to-image
+diffusion model~\cite{ddpm,imagen} for its noise estimate
+$\hat\epsilon_\phi(z_t; y, t)$. The score distillation sampling (SDS)
+gradient
+\begin{equation}
+  \nabla_\theta \mathcal{L}_{\mathrm{SDS}}
+  = \mathbb{E}_{t,\epsilon}\!\left[ w(t)\,
+    \big(\hat\epsilon_\phi(z_t; y, t) - \epsilon\big)\,
+    \frac{\partial x}{\partial \theta} \right]
+  \label{eq:sds}
+\end{equation}
+moves the render toward what the model expects to see. The prompt is made
+view dependent by appending ``front view'', ``side view'' or ``back view''
+according to the camera azimuth~\cite{dreamfusion,threestudio}.
+DreamFusion represents the asset as a NeRF~\cite{nerf};
+DreamGaussian~\cite{dreamgaussian} and GaussianDreamer~\cite{gaussiandreamer}
+keep the SDS loop and replace the NeRF with 3D Gaussian Splatting
+(3DGS)~\cite{3dgs}, which renders much faster. We use the same setting.
+
+\paragraph{The Janus effect.}
+Text-to-image models are trained mostly on photographs taken from the
+front. Given a noisy render of the back of a head, the model tends to
+denoise it toward a face, and the view prompt only partly corrects this.
+SDS then paints a face on the back, later back views look even more like a
+front, and the error locks in, leaving an asset with several faces (the
+Janus or multi-face problem~\cite{perpneg,debias}). Existing fixes change
+the teacher, the prompt or the loss: negative prompts~\cite{perpneg},
+score debiasing~\cite{debias}, depth conditioning~\cite{3dfuse}, multi-view
+fine-tuning~\cite{mvdream,zero123}, an entropy term over views~\cite{esd}
+and a decreasing noise schedule~\cite{dreamtime}. All of them still place
+the camera uniformly at random.
+
+\paragraph{Active view selection.}
+For reconstruction from real images, choosing the next view by expected
+information is well established~\cite{activenerf,fisherrf}, and it is the
+information-driven sensor-planning problem of~\cite{fw}: move a sensor with
+a known field of view (FOV) and line of sight (LOS) to maximise the
+expected entropy reduction. In text-to-3D the sensor is the diffusion
+model, which has a failure mode that real cameras lack: it can misread
+which view it is looking at. This work asks whether choosing cameras by
+the expected information of a \emph{correct} reading, with the misread
+risk learned online, limits the Janus effect. Sec.~\ref{sec:methods}
+develops the measurement model, two Bayes filters and the planning rule,
+Sec.~\ref{sec:procedure} describes a CPU surrogate in which the Janus
+effect arises from Bayes' rule in a front-biased teacher, and
+Sec.~\ref{sec:results} compares the planner with random cameras on three
+objects. Two earlier, greedy versions of the planner are reported in
+Appendix~\ref{app:earlier}.
+
+% ===========================================================================
+\section{Theory and Methods}
+\label{sec:methods}
+
+\subsection{Probabilistic Measurement Model of Score Distillation}
+\label{sec:meas}
+A probabilistic measurement model gives the likelihood
+$p(z \mid \theta, c)$ of a reading $z$ for target state $\theta$ and sensor
+state $c$; when a reading can arise from distinct events, the likelihood
+is a mixture with one term per event~\cite{fw}. Its Fisher information
+\begin{equation}
+  \mathcal{I}(\theta) = \mathbb{E}_z\big[
+     \nabla_\theta \log p(z \mid \theta)\,
+     \nabla_\theta \log p(z \mid \theta)^{\top}\big]
+  \label{eq:fisher}
+\end{equation}
+measures how much one reading reveals about $\theta$. A teacher call at
+camera $c$ and noise level $t$ either recognises the view and pulls the
+render toward the right image, or reads it as another view and pulls it
+toward that image. We therefore treat the denoised image $z = \hat x_0$ as
+a measurement of the asset with likelihood
+\begin{equation}
+  z \mid \theta, c, t \;\sim\;
+  \big(1 - \PJ\big)\, \mathcal{N}\!\big(A(c)\theta,\; R(t)\big)
+  \;+\; \PJ\, q_{\mathrm{wrong}}(z) ,
+  \label{eq:mixture}
+\end{equation}
+where $A(c)\theta$ is the render (for the non-linear renderer, its local
+linearisation) and $q_{\mathrm{wrong}}$ does not depend on $\theta$.
+
+\emph{Noise.} The teacher sees only $z_t = \alpha_t x + \sigma_t\epsilon$,
+i.e.\ $z_t/\alpha_t = x + (\sigma_t/\alpha_t)\epsilon$. By
+Eq.~\eqref{eq:fisher} this carries Fisher information
+$\alpha_t^2/\sigma_t^2$ per pixel, so with a floor $\nu = 0.1$ for the
+teacher's own model error the measurement noise is
+\begin{equation}
+  R(t) = \sigma_t^2/\alpha_t^2 + \nu .
+  \label{eq:R}
+\end{equation}
+Low $t$ is a precise measurement and high $t$ a coarse one.
+
+\emph{Misread probability.} $\PJ$ is the probability that the teacher
+reads the view as one more than $45^\circ$ away or, for the rabbit and
+dragon, as the back of a two-fronted animal (Sec.~\ref{sec:surrogate}).
+Since the teacher sees only $z_t$ and the view word, $\PJ$ can depend on
+the camera only through what the render shows. The same back camera is
+risky while the back of the asset is a blob and safe once the back is
+clearly formed.
+
+\emph{Observing a misread.} The planner never sees the teacher's internal
+view posterior, only $\hat x_0$. A view classifier reads it,
+$q(\psi \mid \hat x_0) \propto \exp(-d(\hat x_0, T_\psi)/\tau)$, with $d$
+the squared distance between blurred grayscale images and $T_\psi$
+reference views of the object class (for the meshes including the
+second-front back views, labelled as fronts). Its mass on far views,
+\begin{equation}
+  y_k = \sum_{\psi:\ |\psi - \phi_k| > 45^\circ} q(\psi \mid \hat x_{0,k}),
+  \label{eq:yk}
+\end{equation}
+is a fractional observation of a misread at step $k$. With a real model
+the classifier would be zero-shot CLIP~\cite{clip}; $\tau = 3$ was set once and frozen.
+
+\subsection{Bayesian Filtering of the Asset and the Misread Risk}
+\label{sec:filters}
+A Bayes filter keeps a belief over an unknown and updates it in a predict
+step, through a Markov model of how the unknown changes, and an update
+step, through Bayes' rule with the new measurement. We track both unknowns
+of Eq.~\eqref{eq:mixture}: the asset $\theta$ and the misread probability
+$\PJ$.
+
+\paragraph{Asset information filter.}
+For a linear-Gaussian measurement $z = A\theta + v$,
+$v \sim \mathcal{N}(0, RI)$, and a Gaussian prior
+$\mathcal{N}(\mu, J^{-1})$, Bayes' rule gives a Gaussian posterior with
+information matrix $J + A^\top A/R$: in information form the update adds
+the Fisher information of the measurement. In the 3DGS renderer
+(Eq.~\eqref{eq:3dgs} below) $\partial x_p/\partial c_i = T_{ip}\alpha_{ip}$,
+so the information a view carries about Gaussian $i$ scales with
+\begin{equation}
+  h_i(c) = \sum_p (T_{ip}\alpha_{ip})^2 ,
+  \label{eq:h}
+\end{equation}
+which contains the FOV through the footprint $\alpha_{ip}$ and the LOS
+through the transmittance $T_{ip}$. A view, however, constrains a Gaussian
+only across its image plane: moving $\mu_i$ along the viewing ray
+$d(c)$ leaves the render unchanged. A scalar belief per Gaussian cannot
+represent this, so we keep a $3\times3$ information matrix $J_i$ per
+Gaussian position. With image axes $E(c)$ ($3\times2$, $EE^\top = I -
+dd^\top$) and an isotropic footprint, the block of $A^\top A$ for $\mu_i$
+is proportional to $h_i(c)(I - dd^\top)$. A misread carries no information
+about $\theta$, so to first order Eq.~\eqref{eq:mixture} scales the
+correct-view term by $1 - \PJ$, and we use the observed $y_k$ for $\PJ$:
+\begin{equation}
+  J_i \leftarrow J_i + (1 - y_k)\, H_i(c_k),\qquad
+  H_i(c) = \frac{h_i(c)}{R(t)\, r}\,\big(I - d(c)\, d(c)^\top\big),
+  \qquad r = \frac{1}{\eta}\max_{c,i} h_i(c),
+  \label{eq:Jdir}
+\end{equation}
+with $J_i = I_3$ initially and $r$ computed once from the initial
+model and then held fixed. The asset changes only through the
+measurements, so the predict step is the identity. The step size
+$\eta = 0.03$, the optimiser's learning rate, reflects that one SDS step
+moves the asset by a fixed step rather than by a Kalman gain and so
+realises only a fraction of a full measurement; the same $H_i$ enters the
+information gain below.
+
+\paragraph{Information gain.}
+The entropy of a 3D Gaussian with information matrix $J$ is
+$\tfrac12\log_2\big((2\pi e)^3/\det J\big)$ bits, and the expected entropy
+reduction (EER) of a measurement is the mutual information between the
+state and the measurement~\cite{fw}. For a Gaussian the posterior entropy
+does not depend on the value of $z$, so
+\begin{equation}
+  \EER(c, t) = \tfrac12 \sum_i \log_2 \frac{\det(J_i + H_i)}{\det J_i}
+             = \tfrac12 \sum_i \log_2 \det\!\big(I_3 + J_i^{-1} H_i(c)\big)
+             \quad\text{[bits]},
+  \label{eq:eerdir}
+\end{equation}
+and because $H_i$ has rank two, Sylvester's identity reduces each term to
+a $2\times2$ determinant. A view scores high when it sees many poorly known
+Gaussians, through a clear line of sight, at low noise, and from a
+direction not yet seen.
+
+\paragraph{Anchored misread-risk filter.}
+The teacher can recognise a view only from content that is already there.
+We measure that content by the bits the asset belief already holds about
+what view $c$ shows,
+\begin{equation}
+  K(c) = \sum_i \Delta H_i\,\frac{h_i(c)}{r},\qquad
+  \Delta H_i = \tfrac12 \log_2 \det J_i ,
+  \label{eq:anchor}
+\end{equation}
+the entropy Gaussian $i$ has lost since its prior, weighted by how much of
+it the view shows. The teacher sees this content under noise of variance
+$R(t)$, and deciding between the right view and a wrong one is a test
+between two hypotheses whose log-odds start at a value set by the view
+word and fall as the evidence $K(c)/R(t)$ grows. We therefore model
+\begin{equation}
+  \PJ(c, t) = \sigma\!\big(f^\top w\big),\qquad
+  f = \Big[\,\mathbb{1}_{\text{front}},\ \mathbb{1}_{\text{side}},\
+          \mathbb{1}_{\text{back}},\ -\ln\!\Big(1 + \frac{K(c)}{R(t)}\Big)\Big],
+  \label{eq:anchorlogit}
+\end{equation}
+that is, $\operatorname{logit}\PJ = a_{s(c)} - b\ln(1 + K/R)$, where $s(c)$
+is the view word of $c$, $a_s$ the log-odds of a misread on a blob and
+$b \ge 0$ the rate at which recognisable content removes it. Solving
+$\PJ \le \tfrac12$ gives a noise ceiling
+$R^\star(c) = K(c)/(e^{a_s/b} - 1)$ that rises in proportion to $K(c)$: a
+back view of a blob has no usable noise level, and it is released at low
+$t$ first and at higher $t$ as its content becomes known.
+
+The weights $w = [a_{\text{front}}, a_{\text{side}}, a_{\text{back}}, b]$
+carry a Gaussian belief $\mathcal{N}(m, S)$ with prior
+$m_0 = [0, 0, 0, 1]$ and $S_0 = I$. Since $y_k$ is non-linear in $w$ we use
+an extended Kalman filter (EKF), linearising the logistic at the current
+mean, $p = \sigma(f^\top m)$, whose slope is $p(1-p)f$. $\PJ$ drifts as
+the asset changes, which we model as a slowly varying Markov process whose
+predict step forgets toward the prior:
+\begin{equation}
+  \begin{aligned}
+  \text{predict:}\quad & S^{-1} \leftarrow \lambda S^{-1} + (1-\lambda) S_0^{-1},\\
+  \text{update:}\quad  & S^{-1} \leftarrow S^{-1} + p(1-p)\, f f^\top,\qquad
+                         m \leftarrow m + S f\,(y_k - p),
+  \end{aligned}
+  \label{eq:ekf}
+\end{equation}
+with $\lambda = 0.995$, $f$ the features of the chosen camera at the drawn
+$t$, and $b$ clipped at zero both in the mean and in each Thompson sample. As for the asset, the update adds the Fisher
+information $p(1-p)ff^\top$ of one Bernoulli reading.
+
+\subsection{Information-Driven Camera Selection}
+\label{sec:policy}
+DreamGaussian draws $t$; the robot sees it and then chooses the camera. A
+reading is correct with probability $1 - \PJ$ and then yields $\EER$ bits,
+while a misread yields none, so the expected value of view $c$ is
+\begin{equation}
+  V(c \mid t) = \big(1 - \PJ(c, t)\big)\;\EER(c, t),
+  \qquad
+  c_k \sim \frac{V(c \mid t)}{\sum_{c' \in \mathcal{C}} V(c' \mid t)} ,
+  \label{eq:V}
+\end{equation}
+over the control set $\mathcal{C}$ of 72 poses. The camera enters through
+$h_i(c)$ (FOV and LOS), the viewing direction $d(c)$, and $K(c)$, which
+sets the risk; none has a closed form in the camera angles, so $V$ is
+evaluated on all 72 poses. For $\PJ$ we use one Thompson
+sample~\cite{thompson,russo} of the risk belief, which also explores where
+the risk is uncertain. Rather than taking the maximum of $V$, which picks
+the same safe view repeatedly and can leave the back unformed
+(Appendix~\ref{app:earlier}), we keep DreamGaussian's random draw and
+replace its uniform density by one proportional to $V$. Random cameras
+are the special case $V = \text{const}$, and no pose with $V > 0$ is
+starved. All runs, the baseline included, draw
+$t \sim \mathcal{U}(0.02, t_{\max})$ with $t_{\max}$ falling linearly from
+0.98 to 0.3 over the first 1000 iterations, a decreasing
+schedule motivated by DreamTime~\cite{dreamtime}.
+
+% ===========================================================================
+\section{Procedure}
+\label{sec:procedure}
+
+\subsection{Simulation Environment}
+\label{sec:surrogate}
+
+\paragraph{Objects and camera.}
+The three objects are shown in Fig.~\ref{fig:objects}. The head is a
+textured unit sphere with a face at azimuth $0^\circ$, ears at
+$\pm90^\circ$, and hair and a blue bow at the back. The rabbit and dragon
+are the Stanford bunny and dragon meshes, coloured and scaled into the unit
+ball with the face at azimuth $0^\circ$. The camera state is
+$c = (\phi, e)$ with azimuth $\phi$ every $10^\circ$ and elevation
+$e \in \{0^\circ, 30^\circ\}$, 72 poses in all; the camera is orthographic,
+looks at the origin along $d(c) = (\cos e\cos\phi, \cos e\sin\phi, \sin e)$,
+and renders $40\times40$ RGB images.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.5\textwidth]{objects}
+  \caption{The three objects from the front, side and back, and the view
+  the teacher can wrongly pull the back toward: the front for the head and
+  the mirrored second front of Eq.~\eqref{eq:mirror} for the meshes.}
+  \label{fig:objects}
+\end{figure}
+
+\paragraph{Teacher.}
+The diffusion model is replaced by the exact denoiser of a Gaussian-mixture
+image prior with one component per view $\psi = (\psi_\phi, \psi_e)$,
+\begin{equation}
+  p(x \mid y) = \sum_{\psi} \pi(\psi \mid y)\,
+                \mathcal{N}(x;\, m_\psi,\, s^2 I),
+  \qquad
+  \pi(\psi \mid y) \propto e^{\kappa \cos\psi_\phi}\cdot
+  \begin{cases} \rho & \psi_\phi \text{ in the prompted sector,}\\
+                (1-\rho)/2 & \text{otherwise,}\end{cases}
+  \label{eq:prior}
+\end{equation}
+where $m_\psi$ is the true object rendered from $\psi$ and $s = 0.25$. The
+factor $e^{\kappa\cos\psi_\phi}$ is the front bias and $\rho$ the prompt
+adherence. The prompt carries only the view word (front for
+$|\phi| \le 45^\circ$, back for $|\phi| \ge 135^\circ$, side otherwise), so
+the teacher never sees $c$, and the components cover both elevations with
+no prior over elevation. Tweedie's formula gives the denoised image in
+closed form as a posterior over views $p(\psi \mid z_t, y)$ times
+per-view posterior means, with the likelihood tempered by $\gamma$ because
+pixels are correlated; SDS then reduces to
+$\nabla_x \propto x - \hat x_0$. The Janus effect is whatever this
+posterior does when the render is ambiguous.
+
+On the head a misread back is pulled toward the front view, which already
+yields a second face. On the rabbit and dragon a misread view only rotates
+the body, whereas a real model shown the back of an animal tends to draw
+its front there. For back views ($|\psi_\phi| > 90^\circ$) we therefore add
+components showing a two-fronted animal, whose rear half is the front half
+reflected through the side plane,
+\begin{equation}
+  m^{\mathrm J}_\psi = \operatorname{fliplr}\big(m_{(180^\circ - \psi_\phi,\ \psi_e)}\big),
+  \label{eq:mirror}
+\end{equation}
+with prior weight $e^{\kappa|\cos\psi_\phi| + w_{\mathrm J}}$ times the
+same prompt factor. The guess is a full, 3D-consistent second face that the
+student can actually grow, and $w_{\mathrm J} < 0$ sets how strongly the
+teacher believes in it.
+
+\paragraph{Student.}
+The student is a basic 3DGS model of isotropic Gaussians with learned
+position $\mu_i$, scale $s_i$, opacity $o_i$ and colour $c_i$, initialised
+on a sphere for the head (2000 Gaussians) and throughout a ball of radius 0.9 for
+the meshes (3000), and rendered by the compositing rule~\cite{3dgs}
+\begin{equation}
+  x_p = \sum_i T_{ip}\,\alpha_{ip}\, c_i + T_{p,\mathrm{end}}\, b,\quad
+  \alpha_{ip} = o_i\, e^{-\lVert q_p - P_c \mu_i\rVert^2 / 2 s_i^2},\quad
+  T_{ip} = \prod_{j\ \text{nearer}} (1 - \alpha_{jp}),
+  \label{eq:3dgs}
+\end{equation}
+where $q_p$ is pixel $p$, $P_c$ projects onto the image plane of $c$,
+$c_i$ is shaded by a fixed Lambertian factor, and $\alpha_{ip}$ is
+clipped at 0.99.
+Geometry is learned, so the Janus effect can appear in shape as well as in
+colour.
+
+\subsection{Planning Loop}
+\label{sec:loop}
+Fig.~\ref{fig:system} shows the loop and Algorithm~1 lists one iteration;
+the baseline replaces steps 3--5 by a uniform random pose and skips
+steps 7--9.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{system.png}
+  \caption{One iteration, following the numbered badges. (1) After
+  DreamGaussian draws $t$, the planner draws the camera by
+  Eq.~\eqref{eq:V}. (2) The student is rendered and noised. (3) The teacher
+  sees only the noised image and the view word and returns $\hat x_0$,
+  which (4) drives the SDS update. (5) A view classifier reads $\hat x_0$,
+  and (6) the two Bayes filters are updated.}
+  \label{fig:system}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\fbox{\parbox{0.95\textwidth}{\small
+\textbf{Algorithm 1.} One iteration $k$ of the anchored planner.
+\begin{enumerate}
+  \setlength\itemsep{0pt}
+  \item Every 50 iterations, compute $h_i(c)$ (Eq.~\eqref{eq:h}) for every
+        pose and Gaussian; at $k = 0$ also set $J_i = I_3$ and the scale
+        $r$ of Eq.~\eqref{eq:Jdir}.
+  \item DreamGaussian draws $t_k \sim \mathcal{U}(0.02, t_{\max}(k))$.
+  \item Compute $R(t_k)$, $\EER(c, t_k)$ and $K(c)$
+        (Eqs.~\eqref{eq:R}, \eqref{eq:eerdir}, \eqref{eq:anchor}) for all
+        72 poses.
+  \item Draw $\tilde w \sim \mathcal{N}(m, S)$ with $\tilde b \ge 0$ and set
+        $\tilde P_{\mathrm J}(c) = \sigma(f(c, t_k)^\top \tilde w)$.
+  \item Draw $c_k$ with probability proportional to
+        $(1 - \tilde P_{\mathrm J}(c))\,\EER(c, t_k)$ (Eq.~\eqref{eq:V}),
+        or uniformly if every score is zero.
+  \item Render $A(c_k)\theta$, call the teacher with $z_t$ and the view word
+        of $c_k$, and take one Adam step on the SDS loss.
+  \item Read $y_k$ from $\hat x_0$ (Eq.~\eqref{eq:yk}).
+  \item Update every $J_i$ by Eq.~\eqref{eq:Jdir}.
+  \item Run the EKF predict and update of Eq.~\eqref{eq:ekf} with
+        $(f(c_k, t_k), y_k)$, using $K(c_k)$ from step~3, and clip the
+        mean of $b$ at zero.
+\end{enumerate}}}
+\end{figure}
+
+\subsection{Parameters and Evaluation Metrics}
+\label{sec:params}
+Table~\ref{tab:params} lists every parameter. The teacher was set so that
+random cameras show the Janus effect often; the planner was set once and
+not tuned per object. The second-front strength $w_{\mathrm J}$ was fixed
+by a rule applied to the baseline runs alone: for each mesh, the strongest
+second front (largest $w_{\mathrm J}$ among the values run: $-2$ to $-7$, $-9$ and $-11$)
+at which random cameras still form the object's shape, i.e.\ reach a
+median (not mean) view PSNR of at least 18\,dB, or the weakest second front if they
+never do. This gives $w_{\mathrm J} = \DragonWJ$ for the dragon; for the rabbit
+no value qualifies, so the weakest, \RabbitWJ, is used.
+Sec.~\ref{sec:sweep} reports every value.
+
+\begin{table}[H]
+  \centering\small
+  \caption{Parameters.}
+  \label{tab:params}
+  \begin{tabular}{lll}
+    \toprule
+    Part & Parameter & Value\\
+    \midrule
+    Camera  & Poses, image & 36 azimuths $\times$ $\{0^\circ, 30^\circ\}$, orthographic; $40\times40$ RGB\\
+    Teacher & Head & $\kappa = 1.5$, $\rho = 0.8$, $\gamma = 0.2$, $s = 0.25$, cosine schedule\\
+            & Rabbit, dragon & $\kappa = 3$, $\rho = 0.8$, $\gamma = 0.2$, $s = 0.25$, linear schedule\\
+            & Second front & Eq.~\eqref{eq:mirror}, $w_{\mathrm J}$ by the rule above\\
+    Student & Gaussians & Head 2000 on a sphere; meshes 3000 in a ball of radius 0.9\\
+            & Adam & lr: colour 0.03, position 0.004, opacity 0.05, scale 0.01\\
+            & Iterations & 1500, one teacher call each\\
+    Noise   & Draw & $t \sim \mathcal{U}(0.02, t_{\max})$, $t_{\max}$: $0.98 \to 0.3$ over 1000 iterations\\
+            & Model error & $\nu = 0.1$ in $R(t)$\\
+    Classifier & Images & Grayscale, Gaussian blur 2 px, $\tau = 3$, far: $>45^\circ$\\
+    Asset filter & Prior, scale & $J_i = I_3$; $\eta = 0.03$ in $r$ (Eq.~\eqref{eq:Jdir}); $h$ every 50 iterations\\
+    Risk filter & EKF & $m_0 = [0, 0, 0, 1]$, $S_0 = I$, $\lambda = 0.995$, one Thompson sample\\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Each final asset is judged by which true view each side of it resembles.
+It is rendered at the 36 azimuths at $0^\circ$ elevation, and for each
+render the nearest true view (smallest pixel error) gives an azimuth
+$\hat\psi(\phi)$. An azimuth is a \emph{face} if
+$|\hat\psi(\phi)| \le 10^\circ$, and neighbouring face azimuths form one
+face; a second front grown on the back matches the true front and so
+counts as a second face. An asset is \emph{Janus} with two or more faces
+and a \emph{success} with one face at the front and a back within
+$45^\circ$ of the true back. A mesh asset can also collapse into a shape
+that looks alike from every side, which the view match may still call a
+success; baseline runs cluster at 13--16.5\,dB view PSNR for such
+shapes and 19.5--25\,dB for real ones, so a mesh asset below 18\,dB is
+counted as a \emph{wrong shape}. The view PSNR, the PSNR of each render
+against the true view from the same azimuth averaged over the 36 azimuths,
+is also reported.
+
+\subsection{Experimental Protocol}
+Each run is one line \texttt{[teacher, policy, options, seed, iterations]}
+of a task list, and \texttt{python cluster/task.py <tasks> <i>} runs line
+$i$ with Python~3, \texttt{numpy}, \texttt{torch} (CPU) and
+\texttt{OMP\_NUM\_THREADS=1}. \texttt{bash cluster/submit.sh <tasks>}
+submits a list as a SLURM job array with one core per run (we used the
+Cornell SCU cluster, where a run of random cameras or the anchored planner takes 1--5
+minutes and one of the greedy planners 20--40 minutes),
+\texttt{bash cluster/fetch.sh <batch>} collects the results, and
+\texttt{python code/analyze\_final.py} produces every table, figure and
+number in Sec.~\ref{sec:results} and Appendix~\ref{app:earlier}. Runs are
+seeded and therefore reproducible. We use 18 seeds per arm on the head and
+6 on each mesh, and report 95\% Wilson intervals and one-sided Fisher exact
+tests against random cameras.
+
+% ===========================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{Reconstruction Outcomes}
+Table~\ref{tab:final} and Fig.~\ref{fig:final_outcomes} give the outcome
+of every run. On the head, random cameras end with a second face in
+\HeadVanillaJanus{} runs and succeed in \HeadVanillaSucc. The anchored
+planner gives the same counts (\HeadAnchorSucc{} success,
+\HeadAnchorJanus{} Janus, $p = \HeadAnchorPs$) and the same view PSNR
+(\HeadVanillaPsnr{} and \HeadAnchorPsnr\,dB), so on the head it does not
+help; Sec.~\ref{sec:theory} explains why. On the rabbit, random cameras
+succeed in \RabbitVanillaSucc{} runs and the planner in
+\RabbitAnchorSucc{} ($p = \RabbitAnchorPs$), with \RabbitVanillaJanus{}
+and \RabbitAnchorJanus{} Janus and \RabbitVanillaShape{} and
+\RabbitAnchorShape{} wrong shapes. On the dragon the corresponding counts
+are \DragonVanillaSucc{} and \DragonAnchorSucc{} success
+($p = \DragonAnchorPs$), \DragonVanillaJanus{} and \DragonAnchorJanus{}
+Janus, and \DragonVanillaShape{} and \DragonAnchorShape{} wrong shapes.
+On the rabbit the difference is large: with random cameras
+\RabbitVanillaShape{} runs collapse into a shape that shows the front from
+every side, whereas the anchored planner forms the rabbit with a single
+face and a proper back in \RabbitAnchorSucc{} runs. On the dragon the
+anchored planner is no better than random cameras.
+
+\begin{table}[H]
+  \centering\small
+  \caption{Outcomes per object and arm: success, Janus and wrong shape out
+  of $n$ seeds, one-sided Fisher exact $p$ against random cameras
+  (vanilla), and mean view PSNR.}
+  \label{tab:final}
+  \input{results/final_table.tex}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{final_outcomes}
+  \caption{Fraction of runs that (a) succeed and (b) end Janus, with 95\%
+  Wilson intervals. Vanilla: random cameras.}
+  \label{fig:final_outcomes}
+\end{figure}
+
+\subsection{Sensitivity to the Janus Strength}
+\label{sec:sweep}
+The three mesh batches differ only in $w_{\mathrm J}$, so together they
+show how the outcome depends on the strength of the second front
+(Fig.~\ref{fig:sweep}). With a strong second front ($w_{\mathrm J} \ge -5$)
+every rabbit run, under either policy, collapses into a shape that shows
+the front from every side, the extreme form of the Janus effect. The view
+match finds no single face in such a shape, so these runs count as wrong
+shapes rather than Janus. As the second front weakens, the anchored planner
+begins to form the real rabbit (one run at $-6$, four at $-7$ and five
+at $-9$ and $-11$), while random cameras collapse in every run down to
+$-9$ and in five of six at $-11$. The dragon depends little on
+$w_{\mathrm J}$: under both policies it forms its long body in one to three
+of six runs and otherwise collapses into a front-facing column.
+
+Two further points follow from the sweep. First, the anchored planner's
+gains come without any Janus asset: across all mesh runs with the
+second-front teacher it never grew a second face, so every additional success is a collapsed asset turned into
+a correct one with a single face. Second, the second-front teacher makes
+even an ordinary success hard. A real two-fronted animal would satisfy it,
+but the student rarely gets there: early in training the teacher pulls the
+back toward a front whose silhouette differs from the sides, the shape
+cannot satisfy both, and the asset collapses into a blob that shows the
+front from every side. The Janus pressure therefore appears as a failure
+to form the object at all rather than as a neat second face. Under the
+earlier painted-face teacher, whose wrong guess keeps the silhouette of
+the back, random cameras formed the rabbit in \PaintRabbitVanillaSucc{}
+runs (Appendix~\ref{app:paint}); under the second front they did so in at
+most one run of six at any strength. The anchored planner protects the
+back from that pull until its shape is known, which is why it keeps
+forming the rabbit where random cameras cannot.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{final_sweep}
+  \caption{Rabbit and dragon: fraction of runs that succeed (solid) or end
+  with a wrong shape (dashed) against the second-front strength
+  $w_{\mathrm J}$; larger $w_{\mathrm J}$ is a stronger pull toward the
+  second front. Dotted: the value chosen by the rule of
+  Sec.~\ref{sec:params}. Table~\ref{tab:sweep} gives every count.}
+  \label{fig:sweep}
+\end{figure}
+
+\subsection{Camera Placement and Risk Prediction}
+Fig.~\ref{fig:final_schedule} shows where each policy points the camera
+over training on the dragon. Random cameras cover every azimuth evenly at
+every stage and noise level. The anchored planner instead sends the early,
+noisy steps mostly to the front and sides, where the content is already
+known, and because the dragon's back stays uncertain it keeps favouring
+the front throughout training. Pooled over seeds, it spends \HeadAnchorBack, \RabbitAnchorBack{} and
+\DragonAnchorBack{} of its steps at the back ($|\phi| \ge 135^\circ$) of
+the head, rabbit and dragon, against 25\% for random cameras.
+
+Because the surrogate exposes the teacher's hidden misread mass at every
+step, the filters can be checked against it. The classifier's reading
+$y_k$ correlates with it at $r = \HeadAnchorRy$, \RabbitAnchorRy{} and
+\DragonAnchorRy{} on the head, rabbit and dragon, and the planner's
+predicted $\PJ$ for the chosen camera at $r = \HeadAnchorRpred$,
+\RabbitAnchorRpred{} and \DragonAnchorRpred. The predicted mean misread
+rate is close to the true one (\HeadAnchorPJpred{} against
+\HeadAnchorPJtrue{} on the head, \RabbitAnchorPJpred{} against
+\RabbitAnchorPJtrue{} on the rabbit and \DragonAnchorPJpred{} against
+\DragonAnchorPJtrue{} on the dragon). With only four weights and $K(c)$,
+the risk filter therefore captures most of the variation in the teacher's
+misreads.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.62\textwidth]{final_polar}
+  \caption{Where the camera points during training on the dragon (seed 0)
+  for (a) random cameras (vanilla) and (b) the anchored planner, seen from
+  above: the angle is the camera azimuth (front at the top) and the
+  distance from the centre is the iteration (centre: start; edge:
+  iteration 1500). Purple: noisy steps ($t > 0.5$); orange: $t \le 0.5$.}
+  \label{fig:final_schedule}
+\end{figure}
+
+\subsection{Qualitative Results}
+Fig.~\ref{fig:final_qual} shows the first three seeds of each arm, not
+selected by outcome. On the head, the Janus runs show a blurred face
+from every side, while the successful runs keep the dark hair and blue bow
+at the back.
+The rabbit assets of random cameras look the same from every side,
+whereas those of the anchored planner have a rounded back with the white
+tail. On the dragon, either policy forms the long body in some seeds and a
+front-facing column in others.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{final_qual}
+  \caption{Final assets for seeds 0--2 at six azimuths. The tag on each
+  first image gives the outcome: S success, J Janus, W wrong shape.
+  Vanilla: random cameras.}
+  \label{fig:final_qual}
+\end{figure}
+
+\subsection{Discussion and Sources of Error}
+\label{sec:theory}
+The anchored risk of Eq.~\eqref{eq:anchorlogit} predicts where the
+planner should help. $K(c)$ counts the entropy lost about the
+\emph{positions} of the Gaussians a view shows, since $J_i$ is the
+information about $\mu_i$, so the planner releases a view to higher noise
+once its geometry is pinned down. On the rabbit and dragon the Janus error
+is geometric, because a second front has a different shape from a back.
+On the head the shape is a given sphere and the error lies only in colour:
+the Gaussians of every view are pinned down at a similar rate whatever
+colour they carry, so $K(c)$ of the back grows as fast as that of the
+front, and the back is released to high noise before its hair and bow
+exist. The misread rates agree with this explanation. On the head the
+teacher misreads \HeadAnchorPJtrue{} of the anchored planner's calls,
+compared with \HeadFinalPJtrue{} for the earlier greedy planner, whose
+risk is read from the render itself (Appendix~\ref{app:earlier}).
+On the rabbit, whose Janus error is geometric, the planner behaves as
+the theory predicts: it holds the back at high risk until its shape is
+known, and so avoids the collapse that random cameras fall into. The
+dragon does not benefit, which suggests that its thin body collapses
+before $K(c)$ has formed content to measure.
+A risk anchored on appearance as well as geometry, for example $K(c)$
+computed from the colour information of each Gaussian, is the change the
+theory suggests.
+
+The main sources of error are the following. The teacher is a surrogate
+with an exact library of true views, so its errors are more structured
+than those of a real model. The outcome metric depends on two thresholds
+(a face within $10^\circ$ and a wrong shape below 18\,dB). Six seeds per
+arm on the meshes and 18 on the head give wide intervals, so only large
+differences can be detected. The second-front strength was set by a rule
+rather than measured from a real model, and Table~\ref{tab:sweep} shows
+how the outcomes change with it. Finally, the view classifier uses
+reference views of the object, which a real system would replace with
+CLIP or a pose estimator; Appendix~\ref{app:gpu} does this with Stable
+Diffusion as the teacher.
+
+% ===========================================================================
+\section{Conclusions}
+This work treated the camera of a text-to-3D pipeline as a sensing
+robot. One SDS call was modelled as a probabilistic measurement whose noise
+is set by the diffusion noise level and whose misread probability depends
+on what the render shows, because the teacher never sees the camera. A
+direction-aware information filter for the asset and a logistic risk
+filter anchored on the entropy the asset belief has already lost drive a
+rule that draws each camera in proportion to the expected information of a
+correct reading. The risk filter tracks the teacher's hidden misreads
+($r = \HeadAnchorRpred$, \RabbitAnchorRpred{} and \DragonAnchorRpred{} on
+the head, rabbit and dragon). With a mirrored second front as the
+teacher's wrong guess, the planner reached \RabbitAnchorSucc{} and
+\DragonAnchorSucc{} success on the rabbit and dragon, against
+\RabbitVanillaSucc{} and \DragonVanillaSucc{} with random cameras.
+On the rabbit, where random cameras collapsed in five of six runs, this
+improvement is significant ($p = \RabbitAnchorPs$), holds at every
+second-front strength from $-7$ to $-11$, and comes without a single Janus
+asset; on the dragon the planner was no
+better than random cameras.
+On the head it matched random cameras (\HeadAnchorSucc), because its
+anchor measures geometry while the head's Janus error lies in colour.
+Future work should anchor the risk on appearance as well as geometry,
+evaluate the planner at scale with a real diffusion model, where a first
+run with Stable Diffusion (Appendix~\ref{app:gpu}) did not yet reduce the
+Janus effect, and combine it with teacher-side
+fixes such as Perp-Neg~\cite{perpneg}, which are complementary.
+
+\begin{thebibliography}{99}\small
+\bibitem{dreamfusion} B.~Poole, A.~Jain, J.~T. Barron, and B.~Mildenhall,
+  ``DreamFusion: Text-to-3D using 2D diffusion,'' in \emph{Proc. Int. Conf.
+  Learn. Represent. (ICLR)}, 2023.
+\bibitem{ddpm} J.~Ho, A.~Jain, and P.~Abbeel, ``Denoising diffusion
+  probabilistic models,'' in \emph{Adv. Neural Inf. Process. Syst.
+  (NeurIPS)}, 2020.
+\bibitem{imagen} C.~Saharia \emph{et al.}, ``Photorealistic text-to-image
+  diffusion models with deep language understanding,'' in \emph{Adv.
+  Neural Inf. Process. Syst. (NeurIPS)}, 2022.
+\bibitem{threestudio} Y.-C. Guo \emph{et al.}, ``threestudio: A unified
+  framework for 3D content generation,'' GitHub repository, 2023. [Online]. Available:
+  \url{https://github.com/threestudio-project/threestudio}
+\bibitem{nerf} B.~Mildenhall, P.~P. Srinivasan, M.~Tancik, J.~T. Barron,
+  R.~Ramamoorthi, and R.~Ng, ``NeRF: Representing scenes as neural radiance
+  fields for view synthesis,'' in \emph{Proc. Eur. Conf. Comput. Vis.
+  (ECCV)}, 2020.
+\bibitem{dreamgaussian} J.~Tang, J.~Ren, H.~Zhou, Z.~Liu, and G.~Zeng,
+  ``DreamGaussian: Generative Gaussian splatting for efficient 3D content
+  creation,'' in \emph{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2024.
+\bibitem{gaussiandreamer} T.~Yi \emph{et al.}, ``GaussianDreamer: Fast
+  generation from text to 3D Gaussians by bridging 2D and 3D diffusion
+  models,'' in \emph{Proc. IEEE/CVF Conf. Comput. Vis. Pattern Recognit.
+  (CVPR)}, 2024.
+\bibitem{3dgs} B.~Kerbl, G.~Kopanas, T.~Leimk\"uhler, and G.~Drettakis,
+  ``3D Gaussian splatting for real-time radiance field rendering,''
+  \emph{ACM Trans. Graph.}, vol.~42, no.~4, Art. no.~139, 2023.
+\bibitem{perpneg} M.~Armandpour, A.~Sadeghian, H.~Zheng, A.~Sadeghian, and
+  M.~Zhou, ``Re-imagine the negative prompt algorithm: Transform 2D
+  diffusion into 3D, alleviate Janus problem, and beyond,''
+  arXiv:2304.04968, 2023.
+\bibitem{debias} S.~Hong, D.~Ahn, and S.~Kim, ``Debiasing scores and prompts
+  of 2D diffusion for view-consistent text-to-3D generation,'' in
+  \emph{Adv. Neural Inf. Process. Syst. (NeurIPS)}, 2023.
+\bibitem{3dfuse} J.~Seo \emph{et al.}, ``Let 2D diffusion model know
+  3D-consistency for robust text-to-3D generation,'' in \emph{Proc. Int.
+  Conf. Learn. Represent. (ICLR)}, 2024.
+\bibitem{mvdream} Y.~Shi, P.~Wang, J.~Ye, M.~Long, K.~Li, and X.~Yang,
+  ``MVDream: Multi-view diffusion for 3D generation,'' in \emph{Proc. Int.
+  Conf. Learn. Represent. (ICLR)}, 2024.
+\bibitem{zero123} R.~Liu, R.~Wu, B.~Van~Hoorick, P.~Tokmakov, S.~Zakharov
+  and C.~Vondrick, ``Zero-1-to-3: Zero-shot one image to 3D object,'' in
+  \emph{Proc. IEEE/CVF Int. Conf. Comput. Vis. (ICCV)}, 2023.
+\bibitem{esd} P.~Wang \emph{et al.}, ``Taming mode collapse in score
+  distillation for text-to-3D generation,'' in \emph{Proc. IEEE/CVF Conf.
+  Comput. Vis. Pattern Recognit. (CVPR)}, 2024, pp.~9037--9047.
+\bibitem{dreamtime} Y.~Huang, J.~Wang, Y.~Shi, B.~Tang, X.~Qi, and L.~Ma,
+  ``DreamTime: An improved optimization strategy for diffusion-guided 3D
+  generation,'' in \emph{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2024.
+\bibitem{activenerf} X.~Pan, Z.~Lai, S.~Song, and G.~Huang, ``ActiveNeRF:
+  Learning where to see with uncertainty estimation,'' in \emph{Proc. Eur.
+  Conf. Comput. Vis. (ECCV)}, 2022.
+\bibitem{fisherrf} W.~Jiang, B.~Lei, and K.~Daniilidis, ``FisherRF: Active
+  view selection and mapping with radiance fields using Fisher
+  information,'' in \emph{Proc. Eur. Conf. Comput. Vis. (ECCV)}, 2024.
+\bibitem{fw} S.~Ferrari and T.~A. Wettergren, \emph{Information-Driven
+  Planning and Control}. Cambridge, MA, USA: MIT Press, 2021.
+\bibitem{clip} A.~Radford \emph{et al.}, ``Learning transferable visual
+models from natural language supervision,'' in \emph{Proc. Int. Conf.
+Mach. Learn. (ICML)}, 2021, pp.~8748--8763.
+\bibitem{thompson} W.~R. Thompson, ``On the likelihood that one unknown
+  probability exceeds another in view of the evidence of two samples,''
+  \emph{Biometrika}, vol.~25, no.~3/4, pp.~285--294, 1933.
+\bibitem{russo} D.~J. Russo, B.~Van~Roy, A.~Kazerouni, I.~Osband, and
+  Z.~Wen, ``A tutorial on Thompson sampling,'' \emph{Found. Trends Mach.
+  Learn.}, vol.~11, no.~1, pp.~1--96, 2018.
+\bibitem{ldm} R.~Rombach, A.~Blattmann, D.~Lorenz, P.~Esser, and
+B.~Ommer, ``High-resolution image synthesis with latent diffusion
+models,'' in \emph{Proc. IEEE/CVF Conf. Comput. Vis. Pattern Recognit.
+(CVPR)}, 2022, pp.~10684--10695.
+\bibitem{cfg} J.~Ho and T.~Salimans, ``Classifier-free diffusion
+guidance,'' in \emph{NeurIPS Workshop Deep Gener. Models Downstream
+Appl.}, 2021.
+\end{thebibliography}
+
+% ===========================================================================
+\appendix
+\section{Greedy Planners and the Painted-Face Teacher}
+\label{app:earlier}
+Two earlier versions of the risk belief used the greedy rule
+$c_k = \arg\max_c V(c \mid t)$ instead of sampling, and $\eta = 1$.
+
+\paragraph{Per-camera Beta risk.}
+$\PJ$ is indexed by the pose and one of eight noise bands, ignoring the
+render. Each call is then a coin with probability $\PJ(c, t)$, whose
+conjugate belief is a Beta distribution: one outcome updates
+$a \leftarrow a + w\,y_k$, $b \leftarrow b + w(1 - y_k)$, with $w$ a
+Gaussian kernel sharing the outcome with azimuths within $20^\circ$ and
+neighbouring bands, and the predict step discounts the counts toward the
+prior $(1, 1)$ with $\lambda = 0.995$.
+
+\paragraph{Render-based risk.}
+Every 50 iterations the planner renders every pose, adds noise
+$(\sigma_t/\alpha_t)\epsilon$ at 13 values of $t$ (6 draws each), and reads
+the noisy copies with its view classifier, giving a simulated misread
+probability $\hat p(A(c)\theta, t)$. A logistic model with features
+$[\mathbb{1}_{\text{front}}, \mathbb{1}_{\text{side}},
+\mathbb{1}_{\text{back}}, \operatorname{logit}\hat p]$ calibrates the
+simulation against the readings $y_k$ with the EKF of Eq.~\eqref{eq:ekf}
+(forgetting $S \leftarrow S/\lambda$).
+
+\paragraph{Results.}
+Table~\ref{tab:app} and Figs.~\ref{fig:app_outcomes}--\ref{fig:app_qual}
+compare all four arms on the head. The greedy render-based planner is the
+best arm there (\HeadFinalSucc{} success, $p = \HeadFinalPs$), and its risk
+filter nearly halves the teacher's misread rate, from \HeadInformationPJtrue{}
+with the per-camera risk to \HeadFinalPJtrue. It looks at the back in only
+\HeadFinalBack{} of its steps, however, and these come in long gaps,
+because under the greedy rule a small difference in $\PJ$ between front
+and back removes the back from most decisions; the sampled rule of the
+anchored planner visits the back about as rarely but steadily. On the meshes, whose back must be built from
+scratch, this starves the back and the asset collapses
+(Table~\ref{tab:paint}); sampling by Eq.~\eqref{eq:V} was introduced to
+prevent this.
+
+\begin{table}[H]
+  \centering\small
+  \caption{All four arms on the head.}
+  \label{tab:app}
+  \input{results/appendix_table.tex}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{app_outcomes}
+  \caption{Head, all four arms: fraction of runs that (a) succeed and (b)
+  end Janus, with 95\% Wilson intervals.}
+  \label{fig:app_outcomes}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{app_qual}
+  \caption{Head, final assets of the two greedy planners for seeds 0--2.}
+  \label{fig:app_qual}
+\end{figure}
+
+\begin{table}[H]
+  \centering\small
+  \caption{Rabbit and dragon with the second-front teacher at every
+  $w_{\mathrm J}$ that was run (asterisk: the value chosen by the rule in
+  Sec.~\ref{sec:params}).}
+  \label{tab:sweep}
+  \input{results/appendix_sweep_table.tex}
+\end{table}
+
+\subsection{Painted-Face Teacher}
+\label{app:paint}
+The first mesh teacher used, instead of Eq.~\eqref{eq:mirror}, the true
+object with eyes and a nose painted on its rearmost point, with $w_{\mathrm J} = -2$ (rabbit) and
+$-3$ (dragon). Such a face keeps the silhouette of the back and covers a
+few pixels, so it is a weak stand-in for a real second front, and the view
+match misses it. A back-face score was therefore added: on the pixels where
+the painted object differs from the true one, the darkness of the eyes and
+the pinkness of the nose against a ring of body pixels, each divided by
+the same contrast in the painted object, with a score above 0.3 counted as
+a face. Table~\ref{tab:paint} and Fig.~\ref{fig:app_paint} give the
+results. The anchored planner reached \PaintRabbitAnchorSucc{} (rabbit) and
+\PaintDragonAnchorSucc{} (dragon) success, against \PaintRabbitVanillaSucc{}
+and \PaintDragonVanillaSucc{} for random cameras and
+\PaintRabbitFinalSucc{} and \PaintDragonFinalSucc{} for the greedy
+render-based planner, most of whose assets collapsed.
+
+\begin{table}[H]
+  \centering\small
+  \caption{Painted-face teacher, all arms; the last column is the mean
+  back-face score.}
+  \label{tab:paint}
+  \input{results/appendix_paint_table.tex}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{app_paint_qual}
+  \caption{Painted-face teacher: final assets of random cameras, the greedy
+  render-based planner and the anchored planner, seeds 0--2.}
+  \label{fig:app_paint}
+\end{figure}
+
+\section{Experiment with Stable Diffusion}
+\label{app:gpu}
+To check that the planner runs with a real diffusion model, we replaced
+the surrogate teacher by Stable Diffusion~1.5~\cite{ldm} and ran both arms for three
+seeds on the Cornell SCU cluster (one NVIDIA Quadro RTX~6000 per seed,
+about 15 minutes for both arms). The prompt is ``a zoomed out DSLR photo of
+a corgi'' with ``front view'', ``side view'' or ``back view'' appended, and
+SDS uses classifier-free guidance~\cite{cfg} with scale 50. The student has 8192 isotropic
+Gaussians rendered at $128\times128$ pixels and upsampled to $512\times512$
+for the VAE, and is trained for 2000 steps with $t_{\max}$ falling from
+0.98 to 0.3 over the first 1200. The view classifier of
+Eq.~\eqref{eq:yk} is zero-shot CLIP ViT-B/32 with the labels ``the front /
+side / back of a corgi'', and the planner is the anchored planner of
+Sec.~\ref{sec:methods} without any change. Since no true views exist, the
+outcome is also judged by CLIP: an asset is Janus if CLIP's front
+probability exceeds 0.5 both within $45^\circ$ of the front and beyond
+$120^\circ$ from it.
+
+All six assets, three per arm, are Janus by this test
+(Fig.~\ref{fig:gpu_qual}): both policies produce a corgi whose face is
+visible from most azimuths. CLIP's front probability around the turntable
+(Fig.~\ref{fig:gpu_pfront}) is no lower at the back for the anchored
+planner than for random cameras; averaged over the back
+($|\phi| \ge 150^\circ$) it is 0.36, 0.29 and 0.57 for random cameras and
+0.59, 0.61 and 0.44 for the planner on seeds 0--2. The experiment therefore
+shows that the planner runs end to end with a real model but gives no
+evidence that it reduces the Janus effect there. Short training with a
+small student, a coarse classifier that also reads the sides of a corgi
+as fronts, and a risk anchored on geometry alone (Sec.~\ref{sec:theory})
+are likely reasons.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.62\textwidth]{app_gpu_qual}
+  \caption{Stable Diffusion teacher: final assets of random cameras
+  (vanilla) and the anchored planner at six azimuths, with CLIP's
+  outcome label.}
+  \label{fig:gpu_qual}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.62\textwidth]{app_gpu_pfront}
+  \caption{Stable Diffusion teacher: CLIP's front probability against the
+  rendering azimuth (thin lines: seeds; thick: mean). The dashed line is
+  the threshold of the outcome test.}
+  \label{fig:gpu_pfront}
+\end{figure}
+
+\section{Code}
+\label{app:code}
+The listings below contain the essential parts of the surrogate: the
+anchored planner's filters (\texttt{planner\_anchor.py}), the planning loop
+and batch runner (\texttt{run\_anchor.py}), and the surrogate teacher
+(\texttt{teacher.py}). The remaining files (the student renderer, the
+asset library, the earlier planners, the analysis and figure scripts, and
+the notebook \texttt{colab/dreamfusion\_planner.ipynb} that runs the
+anchored planner with Stable Diffusion) are in the project repository.
+
+\subsection*{\texttt{code/planner\_anchor.py}}
+\lstinputlisting[language=Python]{code/planner_anchor.py}
+\subsection*{\texttt{code/run\_anchor.py}}
+\lstinputlisting[language=Python]{code/run_anchor.py}
+\subsection*{\texttt{code/teacher.py}}
+\lstinputlisting[language=Python]{code/teacher.py}
+
+\end{document}
+
